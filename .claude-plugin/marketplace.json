@@ -1,0 +1,14 @@
+{
+  "name": "sankhya-jsp-skill",
+  "description": "Skill do Claude Code para gerar componentes e aplicações JSP para o Sankhya Workspace.",
+  "owner": {
+    "name": "Guilhermy Rodrigues"
+  },
+  "plugins": [
+    {
+      "name": "components-html-sankhya",
+      "source": "./",
+      "description": "Gera JSPs seguros para o Sankhya Workspace: gadgets/dashboards a partir do XML do componente e aplicações standalone com roteador de ações."
+    }
+  ]
+}

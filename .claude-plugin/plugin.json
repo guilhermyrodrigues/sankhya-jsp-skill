@@ -1,0 +1,9 @@
+{
+  "name": "components-html-sankhya",
+  "description": "Skill que gera JSPs seguros para o Sankhya Workspace: componentes/gadgets de dashboard e aplicações standalone de página única.",
+  "version": "1.0.0",
+  "author": {
+    "name": "Guilhermy Rodrigues"
+  },
+  "license": "MIT"
+}
