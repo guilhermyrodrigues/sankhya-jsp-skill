@@ -197,6 +197,8 @@
             javax.servlet.jsp.JspWriter out, BigDecimal codUsu) throws Exception {
         if ("listarNotas".equals(acao)) {
             acaoListarNotas(request, out, codUsu);
+        } else if ("resumoPainel".equals(acao)) {
+            acaoResumoPainel(request, out, codUsu);
         } else if ("aprovarRegistro".equals(acao)) {
             acaoAprovarRegistro(request, out, codUsu);
         } else {
@@ -204,18 +206,33 @@
         }
     }
 
-    /* ----------------------- Leitura: listagem paginada -----------------------
+    /* ----------------------- Base das leituras de notas -----------------------
+       FROM e WHERE (periodo + permissao) ficam num lugar so e sao usados por
+       todas as actions de leitura: a regra de permissao nunca fica duplicada.
        PERMISSAO: troque SUA_TABELA_PERMISSAO pela regra da sua empresa
        (references/security.md). O template nao roda enquanto isso nao for feito. */
-    public static void acaoListarNotas(javax.servlet.http.HttpServletRequest request,
-            javax.servlet.jsp.JspWriter out, BigDecimal codUsu) throws Exception {
+    private static final String FROM_NOTAS = " FROM TGFCAB CAB JOIN TSIEMP EMP ON EMP.CODEMP = CAB.CODEMP"
+            + " LEFT JOIN TGFPAR PAR ON PAR.CODPARC = CAB.CODPARC";
+
+    public static StringBuilder whereNotas(javax.servlet.http.HttpServletRequest request,
+            BigDecimal codUsu, List<Object> binds) {
         java.util.Calendar cal = java.util.Calendar.getInstance();
         java.sql.Date hoje = new java.sql.Date(cal.getTimeInMillis());
         cal.set(java.util.Calendar.DAY_OF_MONTH, 1);
         java.sql.Date inicioMes = new java.sql.Date(cal.getTimeInMillis());
 
-        java.sql.Date dtIni = paramData(request.getParameter("dtini"), inicioMes);
-        java.sql.Date dtFim = paramData(request.getParameter("dtfim"), hoje);
+        binds.add(paramData(request.getParameter("dtini"), inicioMes));
+        binds.add(paramData(request.getParameter("dtfim"), hoje));
+        binds.add(codUsu);
+        return new StringBuilder()
+            .append(" WHERE CAB.TIPMOV = 'V' AND CAB.STATUSNOTA = 'L'")
+            .append(" AND CAB.DTNEG >= ? AND CAB.DTNEG < ? + 1")
+            .append(" AND CAB.CODEMP IN (SELECT P.CODEMP FROM <SUA_TABELA_PERMISSAO> P WHERE P.CODUSU = ?)");
+    }
+
+    /* ----------------------- Leitura: listagem paginada ----------------------- */
+    public static void acaoListarNotas(javax.servlet.http.HttpServletRequest request,
+            javax.servlet.jsp.JspWriter out, BigDecimal codUsu) throws Exception {
         BigDecimal codEmp = paramNumero(request.getParameter("codemp"));
         String busca = paramTexto(request.getParameter("busca"), 60);
         int offset = paramInt(request.getParameter("offset"), 0, 0, 10000000);
@@ -223,14 +240,8 @@
 
         /* WHERE compartilhado por contar e listar. Filtro opcional so entra
            quando usado (trecho fixo com ?), sem (? IS NULL OR X = ?). */
-        StringBuilder where = new StringBuilder()
-            .append(" WHERE CAB.TIPMOV = 'V' AND CAB.STATUSNOTA = 'L'")
-            .append(" AND CAB.DTNEG >= ? AND CAB.DTNEG < ? + 1")
-            .append(" AND CAB.CODEMP IN (SELECT P.CODEMP FROM <SUA_TABELA_PERMISSAO> P WHERE P.CODUSU = ?)");
         List<Object> binds = new ArrayList<Object>();
-        binds.add(dtIni);
-        binds.add(dtFim);
-        binds.add(codUsu);
+        StringBuilder where = whereNotas(request, codUsu, binds);
         if (codEmp != null) {
             where.append(" AND CAB.CODEMP = ?");
             binds.add(codEmp);
@@ -239,8 +250,7 @@
             where.append(" AND UPPER(PAR.NOMEPARC) LIKE ?");
             binds.add("%" + busca.toUpperCase() + "%");
         }
-        String from = " FROM TGFCAB CAB JOIN TSIEMP EMP ON EMP.CODEMP = CAB.CODEMP"
-                    + " LEFT JOIN TGFPAR PAR ON PAR.CODPARC = CAB.CODPARC";
+        String from = FROM_NOTAS;
 
         List<java.sql.Statement> stmts = new ArrayList<java.sql.Statement>();
         JdbcWrapper jdbc = null;
@@ -282,6 +292,54 @@
             rs.close();
             sb.append("]}");
             out.print(sb.toString());
+        } finally {
+            fecharSessao(stmts, jdbc);
+        }
+    }
+
+    /* ----------------------- Leitura: resumo do painel -----------------------
+       Agregacao no banco (nunca trazer as linhas para somar no navegador).
+       Os totais gerais saem de funcao analitica, calculada ANTES do FETCH FIRST:
+       os KPIs ficam certos mesmo quando o grafico mostra so as 50 maiores. */
+    public static void acaoResumoPainel(javax.servlet.http.HttpServletRequest request,
+            javax.servlet.jsp.JspWriter out, BigDecimal codUsu) throws Exception {
+        List<Object> binds = new ArrayList<Object>();
+        StringBuilder where = whereNotas(request, codUsu, binds);
+
+        List<java.sql.Statement> stmts = new ArrayList<java.sql.Statement>();
+        JdbcWrapper jdbc = null;
+        try {
+            jdbc = JapeFactory.getEntityFacade().getJdbcWrapper();
+            jdbc.openSession();
+
+            PreparedStatement ps = prepararStmt(stmts, jdbc,
+                "SELECT CAB.CODEMP, MAX(EMP.RAZAOABREV) AS RAZAOABREV,"
+                + " COUNT(*) AS QTD, SUM(NVL(CAB.VLRNOTA, 0)) AS VALOR,"
+                + " SUM(COUNT(*)) OVER () AS QTD_TOTAL, SUM(SUM(NVL(CAB.VLRNOTA, 0))) OVER () AS VALOR_TOTAL"
+                + FROM_NOTAS + where
+                + " GROUP BY CAB.CODEMP ORDER BY VALOR DESC FETCH FIRST 50 ROWS ONLY");
+            bindTodos(ps, binds, 1);
+            ResultSet rs = ps.executeQuery();
+
+            BigDecimal qtdTotal = BigDecimal.ZERO;
+            BigDecimal valorTotal = BigDecimal.ZERO;
+            StringBuilder linhas = new StringBuilder();
+            while (rs.next()) {
+                if (linhas.length() > 0) linhas.append(',');
+                else {
+                    qtdTotal = rs.getBigDecimal("QTD_TOTAL");
+                    valorTotal = rs.getBigDecimal("VALOR_TOTAL");
+                }
+                linhas.append("{\"codemp\":").append(jsonNum(rs.getBigDecimal("CODEMP")))
+                      .append(",\"empresa\":").append(jsonStr(rs.getString("RAZAOABREV")))
+                      .append(",\"qtd\":").append(jsonNum(rs.getBigDecimal("QTD")))
+                      .append(",\"valor\":").append(jsonNum(rs.getBigDecimal("VALOR")))
+                      .append('}');
+            }
+            rs.close();
+            out.print("{\"ok\":true,\"qtdTotal\":" + jsonNum(qtdTotal)
+                    + ",\"valorTotal\":" + jsonNum(valorTotal)
+                    + ",\"rows\":[" + linhas + "]}");
         } finally {
             fecharSessao(stmts, jdbc);
         }
@@ -433,21 +491,23 @@
 </div>
 <% } %>
 
-<nav class="mb-3">
-    <a href="#/listagem" class="btn btn-sm btn-outline-primary">Listagem</a>
-    <a href="#/painel" class="btn btn-sm btn-outline-primary">Painel</a>
-</nav>
+<div class="d-flex flex-wrap gap-3 align-items-end mb-3">
+    <nav>
+        <a href="#/listagem" class="btn btn-sm btn-outline-primary" data-rota="listagem">Listagem</a>
+        <a href="#/painel" class="btn btn-sm btn-outline-primary" data-rota="painel">Painel</a>
+    </nav>
+    <div>
+        <label class="form-label small fw-bold text-muted mb-1" for="fDtIni">Período</label>
+        <div class="input-group input-group-sm">
+            <input type="date" id="fDtIni" class="form-control">
+            <span class="input-group-text">a</span>
+            <input type="date" id="fDtFim" class="form-control">
+        </div>
+    </div>
+</div>
 
 <section id="view-listagem" class="app-view">
     <div class="row g-2 align-items-end mb-3">
-        <div class="col-md-4">
-            <label class="form-label small fw-bold text-muted" for="fDtIni">Período</label>
-            <div class="input-group input-group-sm">
-                <input type="date" id="fDtIni" class="form-control">
-                <span class="input-group-text">a</span>
-                <input type="date" id="fDtFim" class="form-control">
-            </div>
-        </div>
         <div class="col-md-4">
             <label class="form-label small fw-bold text-muted" for="fBusca">Parceiro</label>
             <input type="text" id="fBusca" class="form-control form-control-sm" placeholder="Digite para buscar...">
@@ -468,9 +528,27 @@
 </section>
 
 <section id="view-painel" class="app-view">
-    <%-- [PLACEHOLDER] KPIs e graficos. Botoes de escrita seguem o padrao:
+    <%-- Botoes de escrita seguem o padrao (sem onclick com texto):
          <button type="button" data-acao="aprovar" data-id="123">Aprovar</button> --%>
-    <p class="text-muted">[PLACEHOLDER: painel]</p>
+    <div id="msgPainel"></div>
+    <div class="row g-3 mb-3">
+        <div class="col-md-4"><div class="card shadow-sm border-0 border-start border-primary border-4 p-3">
+            <span class="small fw-bold text-muted text-uppercase">Notas</span>
+            <div class="fs-4 fw-bold text-primary" id="kpiQtd">0</div>
+        </div></div>
+        <div class="col-md-4"><div class="card shadow-sm border-0 border-start border-success border-4 p-3">
+            <span class="small fw-bold text-muted text-uppercase">Valor total</span>
+            <div class="fs-4 fw-bold text-success" id="kpiValor">0</div>
+        </div></div>
+        <div class="col-md-4"><div class="card shadow-sm border-0 border-start border-secondary border-4 p-3">
+            <span class="small fw-bold text-muted text-uppercase">Ticket médio</span>
+            <div class="fs-4 fw-bold text-secondary" id="kpiTicket">0</div>
+        </div></div>
+    </div>
+    <div class="card shadow-sm border-0 p-3">
+        <div class="fw-bold text-secondary mb-2">Valor por empresa (50 maiores)</div>
+        <div id="chartPainel" style="height: 360px;"></div>
+    </div>
 </section>
 
 <script>
@@ -481,6 +559,8 @@ var App = (function () {
     var URL_BASE = window.location.href.split('#')[0];
     var estado = { offset: 0, limite: 25, total: 0 };
     var seqListagem = 0;
+    var seqPainel = 0;
+    var viewAtual = null;
 
     function escapeHtml(v) {
         return String(v == null ? '' : v)
@@ -503,15 +583,15 @@ var App = (function () {
         var dados = $.extend({}, params || {}, { action: action });
         return $.ajax({ url: URL_BASE, method: 'POST', data: dados, dataType: 'json' });
     }
+    function periodo() { return { dtini: $('#fDtIni').val(), dtfim: $('#fDtFim').val() }; }
 
     /* ---------- Listagem: token de sequencia descarta respostas antigas ---------- */
     function carregarListagem() {
         var meu = ++seqListagem;
         carregando(true);
-        chamar('listarNotas', {
-            dtini: $('#fDtIni').val(), dtfim: $('#fDtFim').val(), busca: $('#fBusca').val(),
-            offset: estado.offset, limite: estado.limite
-        }).done(function (r) {
+        chamar('listarNotas', $.extend(periodo(), {
+            busca: $('#fBusca').val(), offset: estado.offset, limite: estado.limite
+        })).done(function (r) {
             if (meu !== seqListagem) return;
             if (!r || !r.ok) { alerta('msgListagem', 'danger', (r && r.erro) || 'Erro ao carregar.'); return; }
             $('#msgListagem').empty();
@@ -543,6 +623,70 @@ var App = (function () {
         $('#btnProxima').prop('disabled', ate >= estado.total);
     }
 
+    /* ---------- Painel: KPIs + grafico ---------- */
+    var graficos = {};
+    function corCss(nomeVar, padrao) {
+        /* canvas do ECharts nao entende var(--x): resolve o valor antes */
+        var v = getComputedStyle(document.documentElement).getPropertyValue(nomeVar).trim();
+        return v || padrao;
+    }
+    /* Uma instancia por elemento + ResizeObserver: um grafico criado com a
+       view escondida nasce com largura minima e nunca se ajusta sozinho. */
+    function obterGrafico(id) {
+        if (graficos[id] && !graficos[id].isDisposed()) return graficos[id];
+        var el = document.getElementById(id);
+        var chart = echarts.init(el);
+        if (window.ResizeObserver) {
+            new ResizeObserver(function () { if (el.clientWidth && !chart.isDisposed()) chart.resize(); }).observe(el);
+        }
+        graficos[id] = chart;
+        return chart;
+    }
+
+    function carregarPainel() {
+        var meu = ++seqPainel;
+        carregando(true);
+        chamar('resumoPainel', periodo()).done(function (r) {
+            if (meu !== seqPainel) return;
+            if (!r || !r.ok) { alerta('msgPainel', 'danger', (r && r.erro) || 'Erro ao carregar.'); return; }
+            $('#msgPainel').empty();
+            renderizarPainel(r);
+        }).fail(function () {
+            if (meu !== seqPainel) return;
+            alerta('msgPainel', 'danger', 'Falha de comunicação com o servidor.');
+        }).always(function () {
+            if (meu === seqPainel) carregando(false);
+        });
+    }
+
+    function renderizarPainel(r) {
+        var qtd = r.qtdTotal || 0, total = r.valorTotal || 0;
+        $('#kpiQtd').text(qtd.toLocaleString('pt-BR'));
+        $('#kpiValor').text(formatarMoeda(total));
+        $('#kpiTicket').text(formatarMoeda(qtd ? total / qtd : 0));
+
+        var nomes = r.rows.map(function (x) { return x.codemp + ' - ' + (x.empresa || ''); });
+        var valores = r.rows.map(function (x) { return x.valor || 0; });
+        var muitas = nomes.length > 15;
+        obterGrafico('chartPainel').setOption({
+            color: [corCss('--cor-primaria', '#1F6FEB')],
+            tooltip: {
+                trigger: 'axis',
+                formatter: function (p) { return escapeHtml(p[0].name) + '<br>' + escapeHtml(formatarMoeda(p[0].value)); }
+            },
+            grid: { left: '3%', right: '4%', bottom: muitas ? 60 : '3%', containLabel: true },
+            xAxis: { type: 'category', data: nomes, axisLabel: { interval: 0, rotate: nomes.length > 6 ? 30 : 0 } },
+            yAxis: { type: 'value' },
+            dataZoom: muitas ? [{ type: 'slider', startValue: 0, endValue: 14 }, { type: 'inside' }] : [],
+            series: [{ type: 'bar', data: valores, itemStyle: { borderRadius: [6, 6, 0, 0] } }]
+        }, true);
+    }
+
+    function recarregarViewAtual() {
+        if (viewAtual === 'painel') carregarPainel();
+        else { estado.offset = 0; carregarListagem(); }
+    }
+
     /* ---------- Escrita: botao desabilitado durante a chamada ---------- */
     function aprovar(botao) {
         var id = botao.getAttribute('data-id');
@@ -568,9 +712,13 @@ var App = (function () {
         var rota = window.location.hash.replace(/^#\/?/, '') || 'listagem';
         var viewId = rota.split('/')[0];
         if (!document.getElementById('view-' + viewId)) viewId = 'listagem';
+        viewAtual = viewId;
         $('.app-view').removeClass('active');
         $('#view-' + viewId).addClass('active');
+        $('[data-rota]').removeClass('active');
+        $('[data-rota="' + viewId + '"]').addClass('active');
         if (viewId === 'listagem') carregarListagem();
+        else if (viewId === 'painel') carregarPainel();
     }
 
     function init() {
@@ -579,9 +727,8 @@ var App = (function () {
         $('#fDtIni').val(iso(new Date(hoje.getFullYear(), hoje.getMonth(), 1)));
         $('#fDtFim').val(iso(hoje));
 
-        var recarregar = function () { estado.offset = 0; carregarListagem(); };
-        $('#fDtIni, #fDtFim').on('change', recarregar);
-        $('#fBusca').on('input', debounce(recarregar, 300));
+        $('#fDtIni, #fDtFim').on('change', recarregarViewAtual);
+        $('#fBusca').on('input', debounce(function () { estado.offset = 0; carregarListagem(); }, 300));
         $('#btnAnterior').on('click', function () { estado.offset = Math.max(0, estado.offset - estado.limite); carregarListagem(); });
         $('#btnProxima').on('click', function () { estado.offset += estado.limite; carregarListagem(); });
 
